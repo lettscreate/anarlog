@@ -82,6 +82,7 @@ pub async fn dispatch_event<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     event: String,
     meeting_id: String,
+    audio_path: Option<String>,
 ) -> Result<u32, String> {
     if !dispatch::KNOWN_EVENTS.contains(&event.as_str()) {
         return Err(format!(
@@ -93,7 +94,8 @@ pub async fn dispatch_event<R: tauri::Runtime>(
     if event == dispatch::EVENT_NOTE_ENHANCED {
         run_markdown_export_automation(&pool, &meeting_id).await;
     }
-    let targeted = dispatch::dispatch_event(&pool, &event, &meeting_id).await?;
+    let targeted =
+        dispatch::dispatch_event(&pool, &event, &meeting_id, audio_path.as_deref()).await?;
     Ok(targeted as u32)
 }
 

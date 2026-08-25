@@ -790,6 +790,7 @@ describe("General Listener Slice", () => {
         expect(dispatchEventMock).toHaveBeenCalledWith(
           "meeting.completed",
           "session-a",
+          "/tmp/session.wav",
         ),
       );
     });
