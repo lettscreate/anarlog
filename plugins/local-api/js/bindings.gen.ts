@@ -46,9 +46,9 @@ async testWebhook(id: string) : Promise<Result<WebhookDelivery, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async dispatchEvent(event: string, meetingId: string) : Promise<Result<number, string>> {
+async dispatchEvent(event: string, meetingId: string, audioPath: string | null) : Promise<Result<number, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("plugin:local-api|dispatch_event", { event, meetingId }) };
+    return { status: "ok", data: await TAURI_INVOKE("plugin:local-api|dispatch_event", { event, meetingId, audioPath }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

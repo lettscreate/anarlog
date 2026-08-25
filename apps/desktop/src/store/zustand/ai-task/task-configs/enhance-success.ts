@@ -199,7 +199,11 @@ export const runEnhanceSuccess = async ({
     }
 
     if (!signal.aborted) {
-      void localApiCommands.dispatchEvent("note.enhanced", args.sessionId);
+      void localApiCommands.dispatchEvent(
+        "note.enhanced",
+        args.sessionId,
+        null,
+      );
       void runNoteEnhancedAutomations(args.sessionId);
       syncCloudApiSnapshotBestEffort(args.sessionId);
       void showSummaryReadyNotification(args.sessionId, trimmedTitle);

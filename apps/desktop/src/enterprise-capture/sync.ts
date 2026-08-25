@@ -93,6 +93,7 @@ export async function dispatchPendingEnterpriseCompletions(): Promise<void> {
     const result = await localApiCommands.dispatchEvent(
       "meeting.completed",
       completion.sessionId,
+      null,
     );
     if (result.status === "error") throw new Error(result.error);
     await runMeetingCompletedAutomations(completion.sessionId);

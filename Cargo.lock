@@ -17865,6 +17865,7 @@ dependencies = [
  "tauri-plugin-db",
  "tauri-specta",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]

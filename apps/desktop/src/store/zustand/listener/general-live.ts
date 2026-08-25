@@ -331,7 +331,11 @@ const createSessionEventHandlers = <T extends LiveStore>(
     }
 
     const dispatchMeetingCompleted = () => {
-      void localApiCommands.dispatchEvent("meeting.completed", targetSessionId);
+      void localApiCommands.dispatchEvent(
+        "meeting.completed",
+        targetSessionId,
+        payload.audio_path ?? null,
+      );
       void runMeetingCompletedAutomations(targetSessionId);
     };
 

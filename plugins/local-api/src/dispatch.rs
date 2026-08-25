@@ -1,16 +1,23 @@
-use std::future::Future;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
 
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
 use sha2::Sha256;
 use sqlx::SqlitePool;
 
 pub const EVENT_MEETING_COMPLETED: &str = "meeting.completed";
 pub const EVENT_NOTE_ENHANCED: &str = "note.enhanced";
 pub const EVENT_TEST: &str = "webhook.test";
+const EVENT_RECORDING_UPLOADED: &str = "recording.uploaded";
 pub const KNOWN_EVENTS: &[&str] = &[EVENT_MEETING_COMPLETED, EVENT_NOTE_ENHANCED];
 
 const DELIVERY_TIMEOUT_SECS: u64 = 10;
+const RECORDING_UPLOAD_TIMEOUT_SECS: u64 = 15 * 60;
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 const RETRY_DELAYS_SECS: &[u64] = &[0, 5, 30];
 const MAX_STATUS_LEN: usize = 200;
 const MAX_CONCURRENT_DELIVERIES: usize = 4;
@@ -120,7 +127,44 @@ fn envelope(event: &str, data: serde_json::Value) -> String {
     .to_string()
 }
 
-async fn meeting_payload(pool: &SqlitePool, meeting_id: &str) -> Result<serde_json::Value, String> {
+fn recording_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/x-m4a",
+        "mp4" => "audio/mp4",
+        "webm" => "audio/webm",
+        "aac" => "audio/aac",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn recording_metadata(audio_path: Option<&str>) -> Option<serde_json::Value> {
+    let path = Path::new(audio_path?);
+    let metadata = tokio::fs::metadata(path).await.ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    Some(serde_json::json!({
+        "file_name": file_name,
+        "file_size_bytes": metadata.len(),
+        "mime_type": recording_mime_type(path),
+    }))
+}
+
+async fn meeting_payload(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    audio_path: Option<&str>,
+) -> Result<serde_json::Value, String> {
     let export = anlg_agent_access::get_meeting_export(pool, meeting_id.to_string())
         .await
         .map_err(|error| error.to_string())?;
@@ -131,10 +175,14 @@ async fn meeting_payload(pool: &SqlitePool, meeting_id: &str) -> Result<serde_js
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    Ok(serde_json::json!({
+    let mut payload = serde_json::json!({
         "meeting": export.meeting,
         "transcript_text": transcript_text,
-    }))
+    });
+    if let Some(recording) = recording_metadata(audio_path).await {
+        payload["recording"] = recording;
+    }
+    Ok(payload)
 }
 
 pub async fn create_endpoint(
@@ -193,6 +241,7 @@ pub async fn dispatch_event(
     pool: &SqlitePool,
     event: &str,
     meeting_id: &str,
+    audio_path: Option<&str>,
 ) -> Result<usize, String> {
     let fanout_permit = acquire_fanout_slot().await?;
     let mut endpoints = anlg_db_app::list_active_webhook_endpoints(pool)
@@ -213,7 +262,11 @@ pub async fn dispatch_event(
         return Ok(0);
     }
 
-    let body = Bytes::from(envelope(event, meeting_payload(pool, meeting_id).await?));
+    let body = Bytes::from(envelope(
+        event,
+        meeting_payload(pool, meeting_id, audio_path).await?,
+    ));
+    let audio_path = audio_path.map(PathBuf::from);
     let targeted = endpoints.len();
     let pool = pool.clone();
     let event = std::sync::Arc::<str>::from(event);
@@ -224,12 +277,13 @@ pub async fn dispatch_event(
             let pool = pool.clone();
             let event = event.clone();
             let body = body.clone();
+            let audio_path = audio_path.clone();
             let delivery_slots = delivery_slots.clone();
             async move {
                 let Ok(_permit) = delivery_slots.acquire_owned().await else {
                     return;
                 };
-                deliver_with_retry(&pool, &endpoint, &event, &body).await;
+                deliver_with_retry(&pool, &endpoint, &event, &body, audio_path.as_deref()).await;
             }
         })
         .await;
@@ -273,7 +327,7 @@ pub async fn send_test(
         serde_json::json!({ "message": "This is a test delivery from Anarlog." }),
     ));
     let delivery_id = format!("dlv_{}", uuid::Uuid::new_v4().simple());
-    let status = deliver_once(endpoint, EVENT_TEST, &body, &delivery_id).await;
+    let status = deliver_once(endpoint, EVENT_TEST, &body, &delivery_id, None).await;
     let delivered = status.delivered;
     let status_text = truncate_status(&status.status);
     if let Err(error) = anlg_db_app::record_webhook_delivery(pool, &endpoint.id, &status_text).await
@@ -291,11 +345,131 @@ struct DeliveryOutcome {
     status: String,
 }
 
+#[derive(Deserialize)]
+struct WebhookResponse {
+    recording_upload: Option<RecordingUploadInstructions>,
+}
+
+#[derive(Deserialize)]
+struct RecordingUploadInstructions {
+    signed_url: String,
+    finalize_url: String,
+    recording_id: String,
+    meeting_id: String,
+    content_type: String,
+}
+
+fn endpoint_requests_recording_upload(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.query_pairs()
+            .any(|(key, value)| key == "recording_upload" && value == "enabled")
+    })
+}
+
+fn same_endpoint_target(endpoint_url: &str, finalize_url: &str) -> bool {
+    let (Ok(endpoint), Ok(finalize)) = (
+        reqwest::Url::parse(endpoint_url),
+        reqwest::Url::parse(finalize_url),
+    ) else {
+        return false;
+    };
+    endpoint.scheme() == finalize.scheme()
+        && endpoint.host_str() == finalize.host_str()
+        && endpoint.port_or_known_default() == finalize.port_or_known_default()
+        && endpoint.path() == finalize.path()
+}
+
+async fn upload_recording(
+    endpoint: &anlg_db_app::WebhookEndpointRow,
+    path: &Path,
+    instructions: &RecordingUploadInstructions,
+    delivery_id: &str,
+) -> Result<(), String> {
+    if !same_endpoint_target(&endpoint.url, &instructions.finalize_url) {
+        return Err("recording finalize URL does not match the configured endpoint".to_string());
+    }
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| format!("could not open recording: {error}"))?;
+    let length = file
+        .metadata()
+        .await
+        .map_err(|error| format!("could not read recording metadata: {error}"))?
+        .len();
+    if length == 0 {
+        return Err("recording is empty".to_string());
+    }
+
+    let upload_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(
+            RECORDING_UPLOAD_TIMEOUT_SECS,
+        ))
+        .build()
+        .map_err(|error| format!("could not create recording upload client: {error}"))?;
+    let upload = upload_client
+        .put(&instructions.signed_url)
+        .header("content-type", &instructions.content_type)
+        .header("content-length", length.to_string())
+        .header("cache-control", "3600")
+        .header("x-upsert", "true")
+        .body(reqwest::Body::wrap_stream(
+            tokio_util::io::ReaderStream::new(file),
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("recording upload failed: {error}"))?;
+    if !upload.status().is_success() {
+        return Err(format!("recording upload returned {}", upload.status()));
+    }
+
+    let body = Bytes::from(envelope(
+        EVENT_RECORDING_UPLOADED,
+        serde_json::json!({
+            "meeting_id": instructions.meeting_id,
+            "recording_id": instructions.recording_id,
+        }),
+    ));
+    let callback_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(DELIVERY_TIMEOUT_SECS))
+        .build()
+        .map_err(|error| format!("could not create recording callback client: {error}"))?;
+    let callback = callback_client
+        .post(&instructions.finalize_url)
+        .header("content-type", "application/json")
+        .header("x-anarlog-event", EVENT_RECORDING_UPLOADED)
+        .header("x-anarlog-delivery", format!("{delivery_id}-recording"))
+        .header(
+            "x-anarlog-timestamp",
+            chrono::Utc::now().timestamp().to_string(),
+        )
+        .header(
+            "x-anarlog-signature",
+            format!(
+                "sha256={}",
+                sign_payload_bytes(&endpoint.secret, body.as_ref())
+            ),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("recording confirmation failed: {error}"))?;
+    if !callback.status().is_success() {
+        return Err(format!(
+            "recording confirmation returned {}",
+            callback.status()
+        ));
+    }
+
+    Ok(())
+}
+
 async fn deliver_with_retry(
     pool: &SqlitePool,
     endpoint: &anlg_db_app::WebhookEndpointRow,
     event: &str,
     body: &Bytes,
+    audio_path: Option<&Path>,
 ) {
     let delivery_id = format!("dlv_{}", uuid::Uuid::new_v4().simple());
     let mut outcome = DeliveryOutcome {
@@ -306,7 +480,7 @@ async fn deliver_with_retry(
         if *delay > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(*delay)).await;
         }
-        outcome = deliver_once(endpoint, event, body, &delivery_id).await;
+        outcome = deliver_once(endpoint, event, body, &delivery_id, audio_path).await;
         if outcome.delivered {
             break;
         }
@@ -331,6 +505,7 @@ async fn deliver_once(
     event: &str,
     body: &Bytes,
     delivery_id: &str,
+    audio_path: Option<&Path>,
 ) -> DeliveryOutcome {
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(DELIVERY_TIMEOUT_SECS))
@@ -366,10 +541,81 @@ async fn deliver_once(
         .await;
 
     match response {
-        Ok(response) => DeliveryOutcome {
-            delivered: response.status().is_success(),
-            status: response.status().to_string(),
-        },
+        Ok(mut response) => {
+            let response_status = response.status();
+            if !response_status.is_success() {
+                return DeliveryOutcome {
+                    delivered: false,
+                    status: response_status.to_string(),
+                };
+            }
+            let should_upload = event == EVENT_MEETING_COMPLETED
+                && audio_path.is_some()
+                && endpoint_requests_recording_upload(&endpoint.url);
+            if !should_upload {
+                return DeliveryOutcome {
+                    delivered: true,
+                    status: response_status.to_string(),
+                };
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_WEBHOOK_RESPONSE_BYTES as u64)
+            {
+                return DeliveryOutcome {
+                    delivered: false,
+                    status: "recording upload response was too large".to_string(),
+                };
+            }
+            let mut response_body = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if response_body.len().saturating_add(chunk.len())
+                            > MAX_WEBHOOK_RESPONSE_BYTES
+                        {
+                            return DeliveryOutcome {
+                                delivered: false,
+                                status: "recording upload response was too large".to_string(),
+                            };
+                        }
+                        response_body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        return DeliveryOutcome {
+                            delivered: false,
+                            status: format!("could not read recording upload response: {error}"),
+                        };
+                    }
+                }
+            }
+            let instructions = serde_json::from_slice::<WebhookResponse>(&response_body)
+                .ok()
+                .and_then(|body| body.recording_upload);
+            let Some(instructions) = instructions else {
+                return DeliveryOutcome {
+                    delivered: true,
+                    status: response_status.to_string(),
+                };
+            };
+            let Some(audio_path) = audio_path else {
+                return DeliveryOutcome {
+                    delivered: false,
+                    status: "recording path disappeared before upload".to_string(),
+                };
+            };
+            match upload_recording(endpoint, audio_path, &instructions, delivery_id).await {
+                Ok(()) => DeliveryOutcome {
+                    delivered: true,
+                    status: format!("{response_status}; recording uploaded"),
+                },
+                Err(error) => DeliveryOutcome {
+                    delivered: false,
+                    status: error,
+                },
+            }
+        }
         Err(error) => DeliveryOutcome {
             delivered: false,
             status: format!("error: {error}"),
@@ -434,7 +680,7 @@ mod tests {
         .await
         .unwrap();
 
-        let targeted = dispatch_event(db.pool(), EVENT_MEETING_COMPLETED, "missing-meeting")
+        let targeted = dispatch_event(db.pool(), EVENT_MEETING_COMPLETED, "missing-meeting", None)
             .await
             .unwrap();
 
@@ -498,6 +744,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn recording_upload_requires_explicit_endpoint_opt_in() {
+        assert!(!endpoint_requests_recording_upload(
+            "https://example.com/webhook"
+        ));
+        assert!(!endpoint_requests_recording_upload(
+            "https://example.com/webhook?recording_upload=disabled"
+        ));
+        assert!(endpoint_requests_recording_upload(
+            "https://example.com/webhook?recording_upload=enabled"
+        ));
+    }
+
+    #[test]
+    fn recording_callback_cannot_send_the_webhook_secret_elsewhere() {
+        let endpoint = "https://crm.example/functions/v1/anarlog-webhook?recording_upload=enabled";
+        assert!(same_endpoint_target(
+            endpoint,
+            "https://crm.example/functions/v1/anarlog-webhook?recording_upload=enabled"
+        ));
+        assert!(!same_endpoint_target(
+            endpoint,
+            "https://attacker.example/functions/v1/anarlog-webhook"
+        ));
+        assert!(!same_endpoint_target(
+            endpoint,
+            "https://crm.example/functions/v1/other"
+        ));
     }
 
     #[tokio::test]

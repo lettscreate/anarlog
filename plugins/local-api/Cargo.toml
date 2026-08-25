@@ -21,7 +21,7 @@ tauri-plugin-db = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 hmac = { workspace = true }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -29,6 +29,7 @@ specta = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 tauri = { workspace = true, features = ["test"] }
 tauri-specta = { workspace = true, features = ["derive", "typescript"] }
-tokio = { workspace = true, features = ["macros", "sync", "rt", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "sync", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
